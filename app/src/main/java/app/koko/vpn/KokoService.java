@@ -25,6 +25,8 @@ import org.torproject.jni.TorService;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
@@ -72,6 +74,7 @@ public final class KokoService extends VpnService {
     private volatile TorService tor;
     private volatile boolean destroyed;
     private volatile boolean forwarding;
+    private volatile int forwardedPort = -1;
     private boolean bound, started, activated, retried, callbackRegistered;
     private int preferredMode = KokoPrefs.MODE_AUTO;
     private ScheduledFuture<?> timer;
@@ -86,13 +89,14 @@ public final class KokoService extends VpnService {
                 @Override public void onAvailable(Network network) {
                     boolean hadAny = !physicalNetworks.isEmpty();
                     physicalNetworks.add(network);
-                    updateUnderlyingNetwork();
+                    // Let Android follow the active default physical network cleanly.
+                    try { setUnderlyingNetworks(null); } catch (RuntimeException ignored) {}
                     if (hadAny) networkSwitched.set(true);
                 }
 
                 @Override public void onLost(Network network) {
                     physicalNetworks.remove(network);
-                    updateUnderlyingNetwork();
+                    try { setUnderlyingNetworks(null); } catch (RuntimeException ignored) {}
                     networkSwitched.set(true);
                 }
             };
@@ -109,14 +113,12 @@ public final class KokoService extends VpnService {
 
     private static long now() { return SystemClock.elapsedRealtime(); }
 
-    private void updateUnderlyingNetwork() {
-        try {
-            if (physicalNetworks.isEmpty()) {
-                setUnderlyingNetworks(null);
-            } else {
-                setUnderlyingNetworks(physicalNetworks.toArray(new Network[0]));
-            }
-        } catch (RuntimeException ignored) {}
+    private static String pickSocksBind() {
+        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            int p = s.getLocalPort();
+            if (p > 0 && p <= 65535) return "127.0.0.1:" + p;
+        } catch (IOException ignored) {}
+        return "auto";
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -125,7 +127,6 @@ public final class KokoService extends VpnService {
             if (started) end(""); else stopSelf();
             return START_NOT_STICKY;
         }
-        // Support both manual START and Android Always-On VPN triggers (SERVICE_INTERFACE / null).
         boolean validStart = action == null || START.equals(action)
                 || VpnService.SERVICE_INTERFACE.equals(action);
         if (!validStart) {
@@ -246,9 +247,10 @@ public final class KokoService extends VpnService {
 
             tun = builder.establish();
             if (tun == null) throw new IOException("TUN establish returned null");
-            updateUnderlyingNetwork();
 
-            String torrc = "ClientOnly 1\nSocksPort auto IPv6Traffic IsolateDestAddr\n"
+            // Use a fixed free loopback port so DisableNetwork 1/0 route switches keep the same port.
+            String socksBind = pickSocksBind();
+            String torrc = "ClientOnly 1\nSocksPort " + socksBind + " IPv6Traffic IsolateDestAddr\n"
                     + "HTTPTunnelPort 0\nSocksPolicy accept 127.0.0.1\nSocksPolicy reject *\n"
                     + "SafeLogging 1\nAvoidDiskWrites 1\nLog err stderr\n";
             Files.write(TorService.getTorrc(this).toPath(), torrc.getBytes(StandardCharsets.UTF_8));
@@ -270,16 +272,26 @@ public final class KokoService extends VpnService {
 
     private void forward(int port) throws IOException {
         File file = new File(getCacheDir(), "forward.yml");
-        // Fast UDP timeout (250ms) prevents QUIC/HTTP3 browsers from stalling on Tor's TCP-only SOCKS5.
         String yaml = "misc:\n  log-level: error\n  task-stack-size: 98304\n"
                 + "  connect-timeout: 30000\n  udp-new-timeout: 250\n"
                 + "tunnel:\n  mtu: " + MTU + "\n  ipv4: " + LOCAL4 + "\n  ipv6: '" + LOCAL6 + "'\n"
-                + "socks5:\n  address: 127.0.0.1\n  port: " + port + "\n"
+                + "socks5:\n  address: 127.0.0.1\n  port: " + port + "\n  udp: 'udp'\n"
                 + "mapdns:\n  address: " + DNS + "\n  port: 53\n"
                 + "  network: 100.64.0.0\n  netmask: 255.192.0.0\n  cache-size: 16384\n";
         Files.write(file.toPath(), yaml.getBytes(StandardCharsets.UTF_8));
         forwarding = TProxyService.TProxyStartService(file.getAbsolutePath(), tun.getFd());
         if (!forwarding) throw new IOException("TProxyStartService failed");
+        forwardedPort = port;
+    }
+
+    private void ensureForwarding(int port) throws IOException {
+        if (forwarding && forwardedPort == port && TProxyService.TProxyIsRunning()) return;
+        if (forwarding) {
+            try { TProxyService.TProxyStopService(); } catch (RuntimeException | LinkageError ignored) {}
+            forwarding = false;
+            forwardedPort = -1;
+        }
+        forward(port);
     }
 
     private boolean networkPresent() {
@@ -294,7 +306,6 @@ public final class KokoService extends VpnService {
 
     private void changeRoute(TorControlConnection control, int route) {
         if (preferredMode != KokoPrefs.MODE_AUTO) {
-            // User locked a specific route: retry it cleanly without silently switching away.
             try {
                 bridges.select(control, route);
                 policy.select(route, now());
@@ -331,15 +342,8 @@ public final class KokoService extends VpnService {
                 return;
             }
             if (service.getSocksPort() <= 0 && now() - startedAt < 12_000) return;
-            Map<String, String> info = ctl.getInfo(Arrays.asList(
-                    "status/bootstrap-phase", "status/circuit-established", "net/listeners/socks"));
-            int port = RoutePolicy.socksPort(info.get("net/listeners/socks"));
-            if (port < 1) throw new IOException("No Tor SOCKS port");
-            if (stopping.get()) return;
-            if (!forwarding) forward(port);
-            boolean live = TProxyService.TProxyIsRunning();
-            if (!live) { end("انتقال ترافیک متوقف شد. دوباره وصل شو."); return; }
 
+            // Configure initial bridge route BEFORE starting TProxyService so SOCKS port is final.
             if (!activated) {
                 activated = true;
                 int target = policy.route();
@@ -350,8 +354,20 @@ public final class KokoService extends VpnService {
                 }
             }
 
+            Map<String, String> info = ctl.getInfo(Arrays.asList(
+                    "status/bootstrap-phase", "status/circuit-established", "net/listeners/socks"));
+            int port = RoutePolicy.socksPort(info.get("net/listeners/socks"));
+            if (port < 1) {
+                // Listener may be briefly reopening right after DisableNetwork 0; wait a tick.
+                return;
+            }
+            if (stopping.get()) return;
+
+            ensureForwarding(port);
+            boolean live = TProxyService.TProxyIsRunning();
+            if (!live) { end("انتقال ترافیک متوقف شد. دوباره وصل شو."); return; }
+
             if (networkSwitched.getAndSet(false) && networkPresent()) {
-                // Physical network changed (e.g. Wi-Fi <-> 4G/5G): refresh Tor circuits promptly.
                 try { ctl.signal("NEWNYM"); } catch (Exception ignored) {}
             }
 
@@ -407,7 +423,6 @@ public final class KokoService extends VpnService {
         if (!stopping.compareAndSet(false, true)) return;
         state = new State(STOPPING, "");
         if (timer != null) timer.cancel(true);
-        // Run teardown on a dedicated thread so a stalled tick() on IO can never deadlock Disconnect.
         new Thread(() -> {
             if (callbackRegistered) {
                 try {
@@ -420,6 +435,7 @@ public final class KokoService extends VpnService {
             try { if (forwarding) TProxyService.TProxyStopService(); }
             catch (RuntimeException | LinkageError ignored) {}
             forwarding = false;
+            forwardedPort = -1;
             try { if (tun != null) tun.close(); } catch (IOException ignored) {}
             tun = null;
             try { if (bridges != null) bridges.stop(); } catch (RuntimeException | LinkageError ignored) {}
