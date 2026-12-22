@@ -59,10 +59,13 @@ final class RoutePolicy {
     }
 
     boolean stalled(long now, boolean network, int progress, boolean ready, boolean transportFailed) {
-        if (transportFailed && network && !ready && now - lastChange >= 4_000L) {
+        // A confirmed transport failure should trigger failover after 3 seconds.
+        if (transportFailed && network && !ready && now - lastChange >= 3_000L) {
             return true;
         }
-        if (!network || !hadNetwork || ready || progress > peak) {
+        // Ignore early bootstrap/cache progress below 30% when deciding whether
+        // meaningful transport progress has occurred.
+        if (!network || !hadNetwork || ready || (progress >= 30 && progress > peak)) {
             lastChange = now;
             peak = progress;
         }
