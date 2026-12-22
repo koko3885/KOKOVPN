@@ -1,0 +1,63 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'app.koko.vpn'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    defaultConfig {
+        applicationId 'app.koko.vpn'
+        minSdk 29
+        targetSdk 36
+        versionCode 2
+        versionName '2.0'
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildTypes {
+        release { minifyEnabled false }
+    }
+    packaging { jniLibs.useLegacyPackaging = true }
+    sourceSets {
+        main.java.srcDir layout.buildDirectory.dir('tor/java')
+        main.jniLibs.srcDir layout.buildDirectory.dir('tor/jni')
+    }
+}
+
+// Use the upstream Java service and its matching Tor binary. Compile the Java
+// sources here so the app does not need the optional GeoIP UI or a JDK 24 toolchain.
+configurations {
+    torBinary { transitive = false }
+    torJava { transitive = false }
+}
+dependencies {
+    torBinary 'info.guardianproject:tor-android:0.4.9.18.1@aar'
+    torJava 'info.guardianproject:tor-android:0.4.9.18.1:sources@jar'
+    implementation 'androidx.annotation:annotation:1.9.1'
+    implementation 'androidx.localbroadcastmanager:localbroadcastmanager:1.1.0'
+    implementation 'com.netzarchitekten:IPtProxy:5.10.0'
+    implementation files('libs/hev-socks5-tunnel.aar')
+    testImplementation 'junit:junit:4.13.2'
+}
+
+def verifiedZip = { File f, String hash ->
+    def sha = java.security.MessageDigest.getInstance('SHA-256').digest(f.bytes).encodeHex().toString()
+    if (sha != hash) throw new GradleException('Unexpected dependency digest for ' + f.name)
+    return zipTree(f)
+}
+def torFiles = tasks.register('unpackTor', Sync) {
+    into layout.buildDirectory.dir('tor')
+    from({ verifiedZip(configurations.torBinary.singleFile, '85083f2e4dcffdda46849b10cda81cbfaf7e484fb0fad3c23b91ee5f7c9ab061') }) {
+        include 'jni/**/libtor.so'
+    }
+    from({ verifiedZip(configurations.torJava.singleFile, 'b86165ca7c0736e069532f3457708ba80e511dcbdf4a8a473fd519a55db50423') }) {
+        into 'java'
+        include '**/*.java'
+    }
+    doFirst {
+        verifiedZip(file('libs/hev-socks5-tunnel.aar'), '1bbdf035cf1185bcff63a3c8396b4949cff8cf385023d3f4d16dff786902ad34')
+    }
+}
+tasks.named('preBuild').configure { dependsOn torFiles }
